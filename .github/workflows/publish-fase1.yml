@@ -1,0 +1,30 @@
+name: publish-fase1
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Actions run id whose baseline artifact to publish"
+        required: true
+      tag:
+        description: "Release tag to create"
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download artifact from run
+        run: gh run download "$RUN_ID" --repo advogadomarciofranco-oss/spacebot -n spacebot-v0.5.0-fase1-linux-x86_64
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+      - name: Verify checksum and create release
+        run: |
+          sha256sum -c SHA256-fase1.txt
+          gh release create "$TAG" spacebot-v0.5.0-fase1-linux-x86_64.tar.gz SHA256-fase1.txt --repo advogadomarciofranco-oss/spacebot --title "Spacebot $TAG" --notes "Upstream v0.5.0 + ethnum 1.5.3 + Fable 5.2 phase-1 patch (AIE modules). Built by Actions run $RUN_ID."
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
