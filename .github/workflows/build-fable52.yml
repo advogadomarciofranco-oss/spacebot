@@ -51,4 +51,5 @@ jobs:
             spacebot-v0.5.0-fase1-linux-x86_64.tar.gz
             SHA256-fase1.txt
       - name: Unit tests (aie and llm modules)
-        run: cargo test --release --lib -- aie:: llm::
+        run: |
+          cargo test --release --lib -- 'aie::' 'llm::'
