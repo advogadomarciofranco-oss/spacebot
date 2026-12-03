@@ -1,0 +1,54 @@
+name: build-fable52
+on:
+  workflow_dispatch:
+  push:
+    branches: [aie-fable52]
+    paths: [".github/workflows/build-fable52.yml"]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: spacedriveapp/spacebot
+          ref: v0.5.0
+      - uses: actions/checkout@v4
+        with:
+          ref: aie-fable52
+          path: fork
+      - name: Toolchain and deps
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake pkg-config libssl-dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: spacebot-v050-${{ hashFiles('Cargo.lock') }}
+      - name: Fix ethnum for Rust 1.97+
+        run: cargo update -p ethnum --precise 1.5.3
+      - name: Apply Fable phase-1 patch
+        run: |
+          git apply --check fork/1-fase1-fable52-4bac90f0.patch
+          git apply fork/1-fase1-fable52-4bac90f0.patch
+          git status --short
+      - name: Build release
+        run: cargo build --release
+      - name: Package
+        run: |
+          git rev-parse HEAD > COMMIT.txt
+          tar czf spacebot-v0.5.0-fase1-linux-x86_64.tar.gz -C target/release spacebot -C ../.. COMMIT.txt
+          sha256sum spacebot-v0.5.0-fase1-linux-x86_64.tar.gz | tee SHA256-fase1.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spacebot-v0.5.0-fase1-linux-x86_64
+          path: |
+            spacebot-v0.5.0-fase1-linux-x86_64.tar.gz
+            SHA256-fase1.txt
+      - name: Unit tests (aie and llm modules)
+        run: cargo test --release --lib -- aie:: llm::
