@@ -25,6 +25,8 @@ jobs:
             ~/.cargo/git
             target
           key: spacebot-v050-${{ hashFiles('Cargo.lock') }}
+      - name: Fix ethnum for Rust 1.97+
+        run: cargo update -p ethnum --precise 1.5.3
       - name: Build
         run: cargo build --release
       - name: Package
