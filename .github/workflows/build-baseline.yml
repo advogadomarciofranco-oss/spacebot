@@ -1,0 +1,40 @@
+name: build-baseline
+on:
+  workflow_dispatch:
+  push:
+    branches: [aie-fable]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: spacedriveapp/spacebot
+          ref: v0.5.0
+      - name: Toolchain and deps
+        run: |
+          rustup toolchain install 1.90 --profile minimal
+          rustup default 1.90
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake pkg-config libssl-dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: spacebot-v050-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        run: |
+          git rev-parse HEAD > COMMIT.txt
+          tar czf spacebot-v0.5.0-linux-x86_64.tar.gz -C target/release spacebot -C ../.. COMMIT.txt
+          sha256sum spacebot-v0.5.0-linux-x86_64.tar.gz | tee SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spacebot-v0.5.0-linux-x86_64
+          path: |
+            spacebot-v0.5.0-linux-x86_64.tar.gz
+            SHA256.txt
