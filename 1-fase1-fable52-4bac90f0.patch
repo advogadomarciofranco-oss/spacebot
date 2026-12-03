@@ -1,0 +1,1923 @@
+diff --git a/migrations/20260410000001_token_usage_extended.sql b/migrations/20260410000001_token_usage_extended.sql
+new file mode 100644
+index 0000000..35f8812
+--- /dev/null
++++ b/migrations/20260410000001_token_usage_extended.sql
+@@ -0,0 +1,4 @@
++-- Extended token ledger columns (AIE phase 1). Additive only.
++ALTER TABLE token_usage ADD COLUMN usage_missing_calls INTEGER NOT NULL DEFAULT 0;
++ALTER TABLE token_usage ADD COLUMN total_latency_ms INTEGER NOT NULL DEFAULT 0;
++ALTER TABLE token_usage ADD COLUMN error_calls INTEGER NOT NULL DEFAULT 0;
+diff --git a/src/aie/config.rs b/src/aie/config.rs
+new file mode 100644
+index 0000000..2363694
+--- /dev/null
++++ b/src/aie/config.rs
+@@ -0,0 +1,197 @@
++//! Optional `aie.toml` configuration.
++//!
++//! Deliberately separate from the main config loader: a missing file or a
++//! parse error yields the defaults (everything disabled), and unknown keys
++//! are ignored.
++
++use serde::Deserialize;
++
++use std::path::Path;
++
++/// File name looked up inside the instance directory.
++pub const AIE_CONFIG_FILE_NAME: &str = "aie.toml";
++
++/// Root of `aie.toml`.
++#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
++#[serde(default)]
++pub struct AieConfig {
++    pub ledger: LedgerConfig,
++    pub governor: GovernorConfig,
++}
++
++/// `[ledger]` section.
++#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
++#[serde(default)]
++pub struct LedgerConfig {
++    pub enabled: bool,
++    pub price: Vec<PriceEntry>,
++}
++
++/// One `[[ledger.price]]` entry. Prices are USD per million tokens.
++#[derive(Debug, Clone, Deserialize, PartialEq)]
++pub struct PriceEntry {
++    /// Full "provider/model" name, bare model name, or a prefix of either.
++    pub model: String,
++    pub input_per_m: f64,
++    pub output_per_m: f64,
++    /// Defaults to `input_per_m` when omitted.
++    #[serde(default)]
++    pub cached_input_per_m: Option<f64>,
++    /// Defaults to `input_per_m` when omitted.
++    #[serde(default)]
++    pub cache_write_per_m: Option<f64>,
++    #[serde(default)]
++    pub status: PriceStatus,
++}
++
++/// How much the operator trusts a price entry.
++#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++pub enum PriceStatus {
++    Confirmed,
++    #[default]
++    Estimated,
++}
++
++/// `[governor]` section.
++#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
++#[serde(default)]
++pub struct GovernorConfig {
++    pub enabled: bool,
++    pub background_llm_concurrency: usize,
++    pub reserve_conversation_slot: bool,
++    pub mem_soft_pct: u8,
++    pub mem_hard_pct: u8,
++    pub mem_check_interval_ms: u64,
++    pub background_permit_timeout_secs: u64,
++}
++
++impl Default for GovernorConfig {
++    fn default() -> Self {
++        Self {
++            enabled: false,
++            background_llm_concurrency: 2,
++            reserve_conversation_slot: true,
++            mem_soft_pct: 70,
++            mem_hard_pct: 85,
++            mem_check_interval_ms: 2000,
++            background_permit_timeout_secs: 120,
++        }
++    }
++}
++
++/// Parse the contents of an `aie.toml` file.
++pub fn parse(contents: &str) -> Result<AieConfig, toml::de::Error> {
++    toml::from_str(contents)
++}
++
++/// Load `<instance_dir>/aie.toml`.
++///
++/// A missing file silently yields the defaults. A read or parse error logs a
++/// warning and also yields the defaults, so a broken file can never enable
++/// anything.
++pub fn load(instance_dir: &Path) -> AieConfig {
++    let path = instance_dir.join(AIE_CONFIG_FILE_NAME);
++
++    let contents = match std::fs::read_to_string(&path) {
++        Ok(contents) => contents,
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++            return AieConfig::default();
++        }
++        Err(error) => {
++            tracing::warn!(
++                %error,
++                path = %path.display(),
++                "failed to read aie.toml, using defaults (all aie features disabled)"
++            );
++            return AieConfig::default();
++        }
++    };
++
++    match parse(&contents) {
++        Ok(aie_config) => aie_config,
++        Err(error) => {
++            // Log only the parser message, never the offending file line.
++            tracing::warn!(
++                error = error.message(),
++                path = %path.display(),
++                "failed to parse aie.toml, using defaults (all aie features disabled)"
++            );
++            AieConfig::default()
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_empty_file_yields_defaults() {
++        let aie_config = parse("").expect("empty file parses");
++        assert_eq!(aie_config, AieConfig::default());
++        assert!(!aie_config.ledger.enabled);
++        assert!(aie_config.ledger.price.is_empty());
++        assert!(!aie_config.governor.enabled);
++        assert_eq!(aie_config.governor.background_llm_concurrency, 2);
++        assert!(aie_config.governor.reserve_conversation_slot);
++        assert_eq!(aie_config.governor.mem_soft_pct, 70);
++        assert_eq!(aie_config.governor.mem_hard_pct, 85);
++        assert_eq!(aie_config.governor.mem_check_interval_ms, 2000);
++        assert_eq!(aie_config.governor.background_permit_timeout_secs, 120);
++    }
++
++    #[test]
++    fn test_partial_file_and_unknown_keys() {
++        let contents = r#"
++            some_future_key = "ignored"
++
++            [ledger]
++            enabled = true
++            another_future_key = 1
++
++            [[ledger.price]]
++            model = "example/model-a"
++            input_per_m = 1
++            output_per_m = 2.5
++            status = "confirmed"
++
++            [[ledger.price]]
++            model = "model-b"
++            input_per_m = 0.5
++            output_per_m = 1.5
++            cached_input_per_m = 0.1
++
++            [governor]
++            enabled = true
++            mem_hard_pct = 90
++        "#;
++        let aie_config = parse(contents).expect("valid file parses");
++
++        assert!(aie_config.ledger.enabled);
++        assert_eq!(aie_config.ledger.price.len(), 2);
++        assert_eq!(aie_config.ledger.price[0].status, PriceStatus::Confirmed);
++        assert_eq!(aie_config.ledger.price[0].input_per_m, 1.0);
++        assert_eq!(aie_config.ledger.price[0].cached_input_per_m, None);
++        assert_eq!(aie_config.ledger.price[1].status, PriceStatus::Estimated);
++        assert_eq!(aie_config.ledger.price[1].cached_input_per_m, Some(0.1));
++        assert!(aie_config.governor.enabled);
++        assert_eq!(aie_config.governor.mem_hard_pct, 90);
++        // Untouched keys keep their defaults.
++        assert_eq!(aie_config.governor.mem_soft_pct, 70);
++        assert_eq!(aie_config.governor.background_llm_concurrency, 2);
++    }
++
++    #[test]
++    fn test_invalid_file_is_an_error() {
++        assert!(parse("[ledger\nenabled = true").is_err());
++        assert!(parse("[governor]\nmem_soft_pct = 300").is_err());
++        assert!(parse("[[ledger.price]]\nmodel = \"missing-prices\"").is_err());
++    }
++
++    #[test]
++    fn test_missing_file_yields_defaults() {
++        let aie_config = load(Path::new("/nonexistent/spacebot-aie-test-directory"));
++        assert_eq!(aie_config, AieConfig::default());
++    }
++}
+diff --git a/src/aie/governor.rs b/src/aie/governor.rs
+new file mode 100644
+index 0000000..17d28f9
+--- /dev/null
++++ b/src/aie/governor.rs
+@@ -0,0 +1,510 @@
++//! Resource governor: bounds concurrent background LLM calls and sheds
++//! background work under memory pressure.
++//!
++//! Only created when `[governor] enabled = true` in `aie.toml`. Conversation
++//! ("channel") calls never queue behind background work and are never refused
++//! because of memory pressure.
++
++use crate::aie::config::GovernorConfig;
++
++use tokio::sync::{OwnedSemaphorePermit, Semaphore};
++
++use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
++use std::sync::{Arc, OnceLock};
++use std::time::{Duration, Instant};
++
++const CGROUP_MEMORY_CURRENT_PATH: &str = "/sys/fs/cgroup/memory.current";
++const CGROUP_MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
++const PROC_MEMINFO_PATH: &str = "/proc/meminfo";
++
++/// Process type that is treated as interactive conversation traffic.
++const CONVERSATION_PROCESS_TYPE: &str = "channel";
++
++/// Upper bound for the background pool, far above anything sensible.
++const MAX_BACKGROUND_CONCURRENCY: usize = 1024;
++
++/// Sentinel for "memory pressure was never sampled".
++const NEVER_CHECKED: u64 = u64::MAX;
++
++static GOVERNOR: OnceLock<Option<Governor>> = OnceLock::new();
++
++/// Initialise the global governor. Idempotent: only the first call counts,
++/// and a governor is only created when `governor_config.enabled` is true.
++pub fn init(governor_config: &GovernorConfig) {
++    GOVERNOR.get_or_init(|| {
++        governor_config
++            .enabled
++            .then(|| Governor::new(governor_config))
++    });
++}
++
++/// The global governor, or `None` when disabled or not initialised.
++pub fn governor() -> Option<&'static Governor> {
++    GOVERNOR.get()?.as_ref()
++}
++
++/// Memory pressure level derived from the soft/hard thresholds.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum MemoryPressure {
++    Normal,
++    Soft,
++    Hard,
++}
++
++impl MemoryPressure {
++    fn as_u8(self) -> u8 {
++        match self {
++            MemoryPressure::Normal => 0,
++            MemoryPressure::Soft => 1,
++            MemoryPressure::Hard => 2,
++        }
++    }
++
++    fn from_u8(value: u8) -> Self {
++        match value {
++            1 => MemoryPressure::Soft,
++            2 => MemoryPressure::Hard,
++            _ => MemoryPressure::Normal,
++        }
++    }
++}
++
++/// Why a background call was not admitted.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum GovernorError {
++    Timeout,
++    MemoryPressure,
++}
++
++impl std::fmt::Display for GovernorError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            GovernorError::Timeout => {
++                f.write_str("governor: timeout aguardando vaga de background")
++            }
++            GovernorError::MemoryPressure => {
++                f.write_str("governor: pressão de memória alta, tarefa de background recusada")
++            }
++        }
++    }
++}
++
++impl std::error::Error for GovernorError {}
++
++/// Holds a governor slot for the duration of one LLM call. Dropping it gives
++/// the slot back.
++#[derive(Debug)]
++pub struct GovernorPermit {
++    permit: Option<OwnedSemaphorePermit>,
++}
++
++impl GovernorPermit {
++    /// Whether a slot is actually held (`false` for bypassed calls).
++    pub fn is_held(&self) -> bool {
++        self.permit.is_some()
++    }
++}
++
++/// Source of the "used memory" fraction (0.0..=1.0), `None` when unavailable.
++type UsedFractionReader = Box<dyn Fn() -> Option<f64> + Send + Sync>;
++
++/// Admission control for LLM calls.
++pub struct Governor {
++    background: Arc<Semaphore>,
++    /// Dedicated conversation pool, `None` means conversation calls bypass.
++    conversation: Option<Arc<Semaphore>>,
++    background_concurrency: u32,
++    permit_timeout: Duration,
++    mem_soft_pct: u8,
++    mem_hard_pct: u8,
++    mem_check_interval_ms: u64,
++    read_used_fraction: UsedFractionReader,
++    started_at: Instant,
++    /// Milliseconds since `started_at` of the last sample, or `NEVER_CHECKED`.
++    last_check_ms: AtomicU64,
++    cached_pressure: AtomicU8,
++}
++
++impl Governor {
++    fn new(governor_config: &GovernorConfig) -> Self {
++        Self::with_reader(governor_config, Box::new(read_system_used_fraction))
++    }
++
++    fn with_reader(governor_config: &GovernorConfig, read_used_fraction: UsedFractionReader) -> Self {
++        let background_concurrency = governor_config
++            .background_llm_concurrency
++            .clamp(1, MAX_BACKGROUND_CONCURRENCY);
++
++        Self {
++            background: Arc::new(Semaphore::new(background_concurrency)),
++            conversation: governor_config
++                .reserve_conversation_slot
++                .then(|| Arc::new(Semaphore::new(1))),
++            background_concurrency: background_concurrency as u32,
++            permit_timeout: Duration::from_secs(governor_config.background_permit_timeout_secs),
++            mem_soft_pct: governor_config.mem_soft_pct,
++            mem_hard_pct: governor_config.mem_hard_pct,
++            mem_check_interval_ms: governor_config.mem_check_interval_ms,
++            read_used_fraction,
++            started_at: Instant::now(),
++            last_check_ms: AtomicU64::new(NEVER_CHECKED),
++            cached_pressure: AtomicU8::new(MemoryPressure::Normal.as_u8()),
++        }
++    }
++
++    /// Current memory pressure, re-sampled at most once per
++    /// `mem_check_interval_ms`. Lock-free, nothing is held across an await.
++    pub fn memory_pressure(&self) -> MemoryPressure {
++        let now_ms = u64::try_from(self.started_at.elapsed().as_millis())
++            .unwrap_or(NEVER_CHECKED - 1)
++            .min(NEVER_CHECKED - 1);
++        let last_check_ms = self.last_check_ms.load(Ordering::Relaxed);
++
++        if last_check_ms != NEVER_CHECKED
++            && now_ms.saturating_sub(last_check_ms) < self.mem_check_interval_ms
++        {
++            return MemoryPressure::from_u8(self.cached_pressure.load(Ordering::Relaxed));
++        }
++
++        let pressure = match (self.read_used_fraction)() {
++            Some(used_fraction) => {
++                classify_pressure(used_fraction, self.mem_soft_pct, self.mem_hard_pct)
++            }
++            None => MemoryPressure::Normal,
++        };
++        self.cached_pressure
++            .store(pressure.as_u8(), Ordering::Relaxed);
++        self.last_check_ms.store(now_ms, Ordering::Relaxed);
++        pressure
++    }
++
++    /// Acquire a slot for one LLM call.
++    ///
++    /// `"channel"` uses its own pool (or bypasses) and is never refused.
++    /// Everything else is background: refused under hard memory pressure,
++    /// limited to one call at a time under soft pressure, and otherwise bound
++    /// by the background pool with a timeout.
++    pub async fn acquire_llm(&self, process_type: &str) -> Result<GovernorPermit, GovernorError> {
++        if process_type == CONVERSATION_PROCESS_TYPE {
++            let Some(conversation) = &self.conversation else {
++                return Ok(GovernorPermit { permit: None });
++            };
++            // The semaphore is never closed; fail open if it ever is.
++            let permit = Arc::clone(conversation).acquire_owned().await.ok();
++            return Ok(GovernorPermit { permit });
++        }
++
++        // Under soft pressure a call takes the whole pool, so background runs
++        // one call at a time without recreating the semaphore.
++        let permits = match self.memory_pressure() {
++            MemoryPressure::Hard => {
++                tracing::warn!(process_type, "governor refused background llm call: memory pressure");
++                return Err(GovernorError::MemoryPressure);
++            }
++            MemoryPressure::Soft => self.background_concurrency,
++            MemoryPressure::Normal => 1,
++        };
++
++        let acquire = Arc::clone(&self.background).acquire_many_owned(permits);
++        match tokio::time::timeout(self.permit_timeout, acquire).await {
++            Ok(Ok(permit)) => Ok(GovernorPermit {
++                permit: Some(permit),
++            }),
++            // The semaphore is never closed; fail open if it ever is.
++            Ok(Err(_)) => Ok(GovernorPermit { permit: None }),
++            Err(_) => {
++                tracing::warn!(
++                    process_type,
++                    timeout_secs = self.permit_timeout.as_secs(),
++                    "governor timed out waiting for a background llm slot"
++                );
++                Err(GovernorError::Timeout)
++            }
++        }
++    }
++}
++
++/// Classify a used-memory fraction (0.0..=1.0) against percentage thresholds.
++/// A soft threshold above the hard one is treated as equal to the hard one.
++pub fn classify_pressure(used_fraction: f64, mem_soft_pct: u8, mem_hard_pct: u8) -> MemoryPressure {
++    if !used_fraction.is_finite() {
++        return MemoryPressure::Normal;
++    }
++
++    let used_pct = used_fraction * 100.0;
++    let hard_pct = f64::from(mem_hard_pct.min(100));
++    let soft_pct = f64::from(mem_soft_pct.min(100)).min(hard_pct);
++
++    if used_pct >= hard_pct {
++        MemoryPressure::Hard
++    } else if used_pct >= soft_pct {
++        MemoryPressure::Soft
++    } else {
++        MemoryPressure::Normal
++    }
++}
++
++/// Used fraction from cgroup v2 `memory.current` / `memory.max` contents.
++/// `None` when there is no limit (`max`) or the contents are not numbers.
++pub fn parse_cgroup_used_fraction(memory_current: &str, memory_max: &str) -> Option<f64> {
++    let memory_max = memory_max.trim();
++    if memory_max == "max" {
++        return None;
++    }
++
++    let limit_bytes: u64 = memory_max.parse().ok()?;
++    let current_bytes: u64 = memory_current.trim().parse().ok()?;
++    if limit_bytes == 0 {
++        return None;
++    }
++
++    Some(current_bytes as f64 / limit_bytes as f64)
++}
++
++/// Used fraction from `/proc/meminfo` contents: `1 - MemAvailable / MemTotal`.
++pub fn parse_meminfo_used_fraction(meminfo: &str) -> Option<f64> {
++    let mut total_kb: Option<u64> = None;
++    let mut available_kb: Option<u64> = None;
++
++    for line in meminfo.lines() {
++        if let Some(rest) = line.strip_prefix("MemTotal:") {
++            total_kb = parse_meminfo_value(rest);
++        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
++            available_kb = parse_meminfo_value(rest);
++        }
++    }
++
++    let total_kb = total_kb?;
++    let available_kb = available_kb?;
++    if total_kb == 0 {
++        return None;
++    }
++
++    let used_kb = total_kb.saturating_sub(available_kb);
++    Some(used_kb as f64 / total_kb as f64)
++}
++
++fn parse_meminfo_value(rest: &str) -> Option<u64> {
++    rest.split_whitespace().next()?.parse().ok()
++}
++
++/// Read the used-memory fraction: cgroup v2 limit first, `/proc/meminfo` as
++/// fallback. `None` (treated as normal pressure) when neither is readable.
++fn read_system_used_fraction() -> Option<f64> {
++    if let Ok(memory_current) = std::fs::read_to_string(CGROUP_MEMORY_CURRENT_PATH)
++        && let Ok(memory_max) = std::fs::read_to_string(CGROUP_MEMORY_MAX_PATH)
++        && let Some(used_fraction) = parse_cgroup_used_fraction(&memory_current, &memory_max)
++    {
++        return Some(used_fraction);
++    }
++
++    let meminfo = std::fs::read_to_string(PROC_MEMINFO_PATH).ok()?;
++    parse_meminfo_used_fraction(&meminfo)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SHORT_WAIT: Duration = Duration::from_millis(200);
++
++    fn test_config(background_llm_concurrency: usize) -> GovernorConfig {
++        GovernorConfig {
++            enabled: true,
++            background_llm_concurrency,
++            // Always re-sample so tests see the injected value.
++            mem_check_interval_ms: 0,
++            ..GovernorConfig::default()
++        }
++    }
++
++    fn governor_with_usage(governor_config: &GovernorConfig, used_fraction: f64) -> Governor {
++        Governor::with_reader(governor_config, Box::new(move || Some(used_fraction)))
++    }
++
++    #[test]
++    fn test_parse_cgroup_used_fraction() {
++        let used_fraction = parse_cgroup_used_fraction("1073741824\n", "4294967296\n");
++        assert_eq!(used_fraction, Some(0.25));
++        assert_eq!(parse_cgroup_used_fraction("1073741824\n", "max\n"), None);
++        assert_eq!(parse_cgroup_used_fraction("garbage", "4294967296"), None);
++        assert_eq!(parse_cgroup_used_fraction("1024", "0"), None);
++        assert_eq!(parse_cgroup_used_fraction("", ""), None);
++    }
++
++    #[test]
++    fn test_parse_meminfo_used_fraction() {
++        let meminfo = "MemTotal:        4000000 kB\n\
++                       MemFree:          200000 kB\n\
++                       MemAvailable:    1000000 kB\n\
++                       Buffers:           50000 kB\n";
++        assert_eq!(parse_meminfo_used_fraction(meminfo), Some(0.75));
++        assert_eq!(parse_meminfo_used_fraction("MemTotal: 4000000 kB\n"), None);
++        assert_eq!(
++            parse_meminfo_used_fraction("MemTotal: 0 kB\nMemAvailable: 0 kB\n"),
++            None
++        );
++        assert_eq!(parse_meminfo_used_fraction(""), None);
++    }
++
++    #[test]
++    fn test_classify_pressure_thresholds() {
++        assert_eq!(classify_pressure(0.50, 70, 85), MemoryPressure::Normal);
++        assert_eq!(classify_pressure(0.699, 70, 85), MemoryPressure::Normal);
++        assert_eq!(classify_pressure(0.70, 70, 85), MemoryPressure::Soft);
++        assert_eq!(classify_pressure(0.849, 70, 85), MemoryPressure::Soft);
++        assert_eq!(classify_pressure(0.85, 70, 85), MemoryPressure::Hard);
++        assert_eq!(classify_pressure(1.20, 70, 85), MemoryPressure::Hard);
++        // Soft above hard collapses onto hard.
++        assert_eq!(classify_pressure(0.80, 90, 85), MemoryPressure::Normal);
++        assert_eq!(classify_pressure(0.85, 90, 85), MemoryPressure::Hard);
++        assert_eq!(classify_pressure(f64::NAN, 70, 85), MemoryPressure::Normal);
++    }
++
++    #[test]
++    fn test_unreadable_memory_is_normal_pressure() {
++        let governor = Governor::with_reader(&test_config(2), Box::new(|| None));
++        assert_eq!(governor.memory_pressure(), MemoryPressure::Normal);
++    }
++
++    #[test]
++    fn test_system_reader_does_not_panic() {
++        // Must not panic even where /sys or /proc are missing.
++        let _ = read_system_used_fraction();
++        let governor = Governor::new(&test_config(2));
++        let _ = governor.memory_pressure();
++    }
++
++    #[test]
++    fn test_pressure_is_cached_for_the_interval() {
++        let samples = Arc::new(AtomicU64::new(0));
++        let counter = Arc::clone(&samples);
++        let governor_config = GovernorConfig {
++            mem_check_interval_ms: 60_000,
++            ..test_config(2)
++        };
++        let governor = Governor::with_reader(
++            &governor_config,
++            Box::new(move || {
++                counter.fetch_add(1, Ordering::Relaxed);
++                Some(0.75)
++            }),
++        );
++
++        assert_eq!(governor.memory_pressure(), MemoryPressure::Soft);
++        assert_eq!(governor.memory_pressure(), MemoryPressure::Soft);
++        assert_eq!(samples.load(Ordering::Relaxed), 1);
++    }
++
++    #[test]
++    fn test_error_messages() {
++        assert_eq!(
++            GovernorError::Timeout.to_string(),
++            "governor: timeout aguardando vaga de background"
++        );
++        assert_eq!(
++            GovernorError::MemoryPressure.to_string(),
++            "governor: pressão de memória alta, tarefa de background recusada"
++        );
++    }
++
++    #[tokio::test]
++    async fn test_channel_is_never_blocked_by_background() {
++        let governor = governor_with_usage(&test_config(1), 0.10);
++        let _background = governor.acquire_llm("worker").await.expect("first slot");
++
++        let channel = tokio::time::timeout(SHORT_WAIT, governor.acquire_llm("channel"))
++            .await
++            .expect("channel must not wait behind background")
++            .expect("channel is never refused");
++        assert!(channel.is_held());
++    }
++
++    #[tokio::test]
++    async fn test_channel_bypasses_without_reserved_slot() {
++        let governor_config = GovernorConfig {
++            reserve_conversation_slot: false,
++            ..test_config(1)
++        };
++        let governor = governor_with_usage(&governor_config, 0.10);
++        let _background = governor.acquire_llm("branch").await.expect("first slot");
++
++        let first = governor.acquire_llm("channel").await.expect("bypass");
++        let second = governor.acquire_llm("channel").await.expect("bypass");
++        assert!(!first.is_held());
++        assert!(!second.is_held());
++    }
++
++    #[tokio::test]
++    async fn test_hard_pressure_refuses_background_but_not_channel() {
++        let governor = governor_with_usage(&test_config(2), 0.95);
++
++        for process_type in ["worker", "branch", "compactor", "cortex", "anything"] {
++            let result = governor.acquire_llm(process_type).await;
++            assert_eq!(result.unwrap_err(), GovernorError::MemoryPressure);
++        }
++
++        let channel = tokio::time::timeout(SHORT_WAIT, governor.acquire_llm("channel"))
++            .await
++            .expect("channel must not be blocked by memory pressure");
++        assert!(channel.is_ok());
++    }
++
++    #[tokio::test]
++    async fn test_background_times_out_when_pool_is_exhausted() {
++        let governor_config = GovernorConfig {
++            background_permit_timeout_secs: 1,
++            ..test_config(1)
++        };
++        let governor = governor_with_usage(&governor_config, 0.10);
++        let _held = governor.acquire_llm("worker").await.expect("first slot");
++
++        let started_at = Instant::now();
++        let result = governor.acquire_llm("worker").await;
++        assert_eq!(result.unwrap_err(), GovernorError::Timeout);
++        assert!(started_at.elapsed() >= Duration::from_millis(900));
++    }
++
++    #[tokio::test]
++    async fn test_dropped_permit_returns_the_slot() {
++        let governor = governor_with_usage(&test_config(1), 0.10);
++
++        let first = governor.acquire_llm("worker").await.expect("first slot");
++        assert!(first.is_held());
++        drop(first);
++
++        let second = tokio::time::timeout(SHORT_WAIT, governor.acquire_llm("worker"))
++            .await
++            .expect("slot must be free again")
++            .expect("second slot");
++        assert!(second.is_held());
++    }
++
++    #[tokio::test]
++    async fn test_normal_pressure_allows_full_concurrency() {
++        let governor = governor_with_usage(&test_config(3), 0.10);
++
++        let _first = governor.acquire_llm("worker").await.expect("slot");
++        let _second = governor.acquire_llm("branch").await.expect("slot");
++        let third = tokio::time::timeout(SHORT_WAIT, governor.acquire_llm("cortex")).await;
++        assert!(third.is_ok());
++    }
++
++    #[tokio::test]
++    async fn test_soft_pressure_limits_background_to_one() {
++        let governor = governor_with_usage(&test_config(3), 0.75);
++        assert_eq!(governor.memory_pressure(), MemoryPressure::Soft);
++
++        let first = governor.acquire_llm("worker").await.expect("first slot");
++
++        // A second background call must wait even though the pool has 3 slots.
++        let second = tokio::time::timeout(SHORT_WAIT, governor.acquire_llm("worker")).await;
++        assert!(second.is_err());
++
++        drop(first);
++        let third = tokio::time::timeout(SHORT_WAIT, governor.acquire_llm("worker"))
++            .await
++            .expect("slot must be free after the first call finished");
++        assert!(third.is_ok());
++    }
++}
+diff --git a/src/aie/mod.rs b/src/aie/mod.rs
+new file mode 100644
+index 0000000..535cdd0
+--- /dev/null
++++ b/src/aie/mod.rs
+@@ -0,0 +1,61 @@
++//! AIE phase 1 ("measure and protect"): opt-in token ledger and resource
++//! governor.
++//!
++//! Everything here is gated behind flags in the optional
++//! `<instance_dir>/aie.toml`. With the file absent, or the flags off, every
++//! accessor reports "disabled" and callers keep the upstream behaviour.
++
++pub mod config;
++pub mod governor;
++pub mod pricing_override;
++
++pub use config::AieConfig;
++
++use std::path::Path;
++use std::sync::OnceLock;
++
++static CONFIG: OnceLock<AieConfig> = OnceLock::new();
++static DEFAULT_CONFIG: OnceLock<AieConfig> = OnceLock::new();
++
++/// Load `aie.toml` from the instance directory and initialise the governor
++/// and the price override table.
++///
++/// Idempotent: only the first call has any effect, later calls (including
++/// calls with a different directory) are no-ops.
++pub fn init(instance_dir: &Path) {
++    CONFIG.get_or_init(|| {
++        let aie_config = config::load(instance_dir);
++        governor::init(&aie_config.governor);
++        pricing_override::init(&aie_config.ledger);
++
++        if aie_config.ledger.enabled || aie_config.governor.enabled {
++            tracing::info!(
++                ledger_enabled = aie_config.ledger.enabled,
++                governor_enabled = aie_config.governor.enabled,
++                price_overrides = aie_config.ledger.price.len(),
++                "aie features enabled"
++            );
++        }
++
++        aie_config
++    });
++}
++
++/// The global AIE configuration. Returns the defaults (everything disabled)
++/// until `init` has run.
++pub fn config() -> &'static AieConfig {
++    match CONFIG.get() {
++        Some(aie_config) => aie_config,
++        None => DEFAULT_CONFIG.get_or_init(AieConfig::default),
++    }
++}
++
++/// Whether the extended token ledger is enabled.
++pub fn ledger_enabled() -> bool {
++    config().ledger.enabled
++}
++
++/// The global resource governor, or `None` when it is disabled.
++pub fn governor() -> Option<&'static governor::Governor> {
++    governor::governor()
++}
+diff --git a/src/aie/pricing_override.rs b/src/aie/pricing_override.rs
+new file mode 100644
+index 0000000..51777c9
+--- /dev/null
++++ b/src/aie/pricing_override.rs
+@@ -0,0 +1,190 @@
++//! Operator-supplied price overrides from `[[ledger.price]]` in `aie.toml`.
++//!
++//! The table is only populated when `ledger.enabled` is true, so lookups are
++//! always a miss with the ledger off.
++
++use crate::aie::config::{LedgerConfig, PriceEntry, PriceStatus};
++
++use std::sync::OnceLock;
++
++static TABLE: OnceLock<PriceTable> = OnceLock::new();
++
++/// Per-token prices (USD) resolved from one override entry.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct PriceOverride {
++    pub input: f64,
++    pub output: f64,
++    pub cached_input: f64,
++    pub cache_write: f64,
++    pub is_confirmed: bool,
++}
++
++/// Prefix-matched price overrides.
++#[derive(Debug, Clone, Default)]
++pub struct PriceTable {
++    prices: Vec<(String, PriceOverride)>,
++}
++
++impl PriceTable {
++    /// Build a table from config entries. Entries with an empty model or with
++    /// negative / non-finite prices are skipped with a warning.
++    pub fn from_entries(entries: &[PriceEntry]) -> Self {
++        let per_token = |price_per_million: f64| price_per_million / 1_000_000.0;
++        let mut prices = Vec::with_capacity(entries.len());
++
++        for entry in entries {
++            let model_prefix = entry.model.trim();
++            if model_prefix.is_empty() {
++                tracing::warn!("ignoring ledger price entry with empty model");
++                continue;
++            }
++
++            let cached_input_per_m = entry.cached_input_per_m.unwrap_or(entry.input_per_m);
++            let cache_write_per_m = entry.cache_write_per_m.unwrap_or(entry.input_per_m);
++            let all_prices = [
++                entry.input_per_m,
++                entry.output_per_m,
++                cached_input_per_m,
++                cache_write_per_m,
++            ];
++            if all_prices
++                .iter()
++                .any(|price| !price.is_finite() || *price < 0.0)
++            {
++                tracing::warn!(
++                    model = model_prefix,
++                    "ignoring ledger price entry with negative or non-finite price"
++                );
++                continue;
++            }
++
++            prices.push((
++                model_prefix.to_string(),
++                PriceOverride {
++                    input: per_token(entry.input_per_m),
++                    output: per_token(entry.output_per_m),
++                    cached_input: per_token(cached_input_per_m),
++                    cache_write: per_token(cache_write_per_m),
++                    is_confirmed: entry.status == PriceStatus::Confirmed,
++                },
++            ));
++        }
++
++        Self { prices }
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.prices.is_empty()
++    }
++
++    /// Find the override whose model prefix is the longest one matching
++    /// either the full name ("provider/model") or the model portion after the
++    /// first `/`. On equal length the first entry in the file wins.
++    pub fn lookup(&self, model_name: &str) -> Option<PriceOverride> {
++        let model_part = model_name
++            .split_once('/')
++            .map(|(_, model)| model)
++            .unwrap_or(model_name);
++
++        let mut best: Option<(usize, PriceOverride)> = None;
++        for (prefix, price) in &self.prices {
++            let is_match =
++                model_name.starts_with(prefix.as_str()) || model_part.starts_with(prefix.as_str());
++            if !is_match {
++                continue;
++            }
++            let is_better = match best {
++                Some((best_length, _)) => prefix.len() > best_length,
++                None => true,
++            };
++            if is_better {
++                best = Some((prefix.len(), *price));
++            }
++        }
++
++        best.map(|(_, price)| price)
++    }
++}
++
++/// Initialise the global table. Called once from `crate::aie::init`.
++pub fn init(ledger: &LedgerConfig) {
++    let table = if ledger.enabled {
++        PriceTable::from_entries(&ledger.price)
++    } else {
++        PriceTable::default()
++    };
++    let _ = TABLE.set(table);
++}
++
++/// The global table, or `None` before `init`.
++pub fn table() -> Option<&'static PriceTable> {
++    TABLE.get()
++}
++
++/// Look up an override in the global table.
++pub fn lookup(model_name: &str) -> Option<PriceOverride> {
++    TABLE.get()?.lookup(model_name)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn entry(model: &str, input_per_m: f64, output_per_m: f64) -> PriceEntry {
++        PriceEntry {
++            model: model.to_string(),
++            input_per_m,
++            output_per_m,
++            cached_input_per_m: None,
++            cache_write_per_m: None,
++            status: PriceStatus::Estimated,
++        }
++    }
++
++    #[test]
++    fn test_longest_prefix_wins() {
++        let table = PriceTable::from_entries(&[
++            entry("example/model", 1.0, 2.0),
++            entry("example/model-large", 10.0, 20.0),
++        ]);
++
++        let small = table.lookup("example/model-small").expect("prefix match");
++        assert!((small.input - 1.0 / 1_000_000.0).abs() < 1e-15);
++
++        let large = table
++            .lookup("example/model-large-2026")
++            .expect("prefix match");
++        assert!((large.input - 10.0 / 1_000_000.0).abs() < 1e-15);
++    }
++
++    #[test]
++    fn test_matches_full_name_or_model_part() {
++        let table = PriceTable::from_entries(&[entry("model-a", 1.0, 2.0)]);
++        assert!(table.lookup("model-a").is_some());
++        assert!(table.lookup("example/model-a-turbo").is_some());
++        assert!(table.lookup("example/other").is_none());
++    }
++
++    #[test]
++    fn test_optional_prices_default_to_input() {
++        let mut confirmed = entry("example/model", 4.0, 8.0);
++        confirmed.status = PriceStatus::Confirmed;
++        confirmed.cached_input_per_m = Some(1.0);
++        let table = PriceTable::from_entries(&[confirmed]);
++
++        let price = table.lookup("example/model").expect("exact match");
++        assert!(price.is_confirmed);
++        assert!((price.cached_input - 1.0 / 1_000_000.0).abs() < 1e-15);
++        assert!((price.cache_write - 4.0 / 1_000_000.0).abs() < 1e-15);
++    }
++
++    #[test]
++    fn test_invalid_entries_are_skipped() {
++        let table = PriceTable::from_entries(&[
++            entry("  ", 1.0, 2.0),
++            entry("negative", -1.0, 2.0),
++            entry("not-finite", f64::NAN, 2.0),
++        ]);
++        assert!(table.is_empty());
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 87af2d3..7a883c8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,7 @@
+ //! Spacebot: A Rust agentic system where every LLM process has a dedicated role.
+ 
+ pub mod agent;
++pub mod aie;
+ pub mod api;
+ pub mod auth;
+ pub mod config;
+diff --git a/src/llm/manager.rs b/src/llm/manager.rs
+index 1c4d598..0d30cbd 100644
+--- a/src/llm/manager.rs
++++ b/src/llm/manager.rs
+@@ -67,6 +67,9 @@ impl LlmManager {
+ 
+     /// Set the instance directory and load any existing OAuth credentials.
+     pub async fn set_instance_dir(&self, instance_dir: PathBuf) {
++        // Optional aie.toml (idempotent, everything off when the file is absent).
++        crate::aie::init(&instance_dir);
++
+         if let Ok(Some(creds)) = crate::auth::load_credentials(&instance_dir) {
+             tracing::info!("loaded Anthropic OAuth credentials from auth.json");
+             *self.anthropic_oauth_credentials.write().await = Some(creds);
+@@ -93,6 +96,9 @@ impl LlmManager {
+ 
+     /// Initialize with an instance directory (for use at construction time).
+     pub async fn with_instance_dir(config: LlmConfig, instance_dir: PathBuf) -> Result<Self> {
++        // Optional aie.toml (idempotent, everything off when the file is absent).
++        crate::aie::init(&instance_dir);
++
+         let http_client = reqwest::Client::builder()
+             .timeout(std::time::Duration::from_secs(120))
+             .build()
+diff --git a/src/llm/model.rs b/src/llm/model.rs
+index deba032..cfb5e1c 100644
+--- a/src/llm/model.rs
++++ b/src/llm/model.rs
+@@ -374,9 +374,26 @@ impl CompletionModel for SpacebotModel {
+         &self,
+         request: CompletionRequest,
+     ) -> Result<completion::CompletionResponse<RawResponse>, CompletionError> {
++        // Governor-only: `None` (no wait at all) when the governor is disabled.
++        // Held until this call returns.
++        let _governor_permit = if let Some(governor) = crate::aie::governor() {
++            Some(
++                governor
++                    .acquire_llm(self.process_type.as_deref().unwrap_or("worker"))
++                    .await
++                    .map_err(|error| CompletionError::ProviderError(error.to_string()))?,
++            )
++        } else {
++            None
++        };
++
+         #[cfg(feature = "metrics")]
+         let start = std::time::Instant::now();
+ 
++        // Ledger-only: total latency of the whole routed call (retries and
++        // fallbacks included). `None` when the ledger is disabled.
++        let ledger_started_at = crate::aie::ledger_enabled().then(std::time::Instant::now);
++
+         let result = async move {
+             let Some(routing) = &self.routing else {
+                 // No routing config — just call the model directly, no fallback/retry
+@@ -587,17 +604,44 @@ impl CompletionModel for SpacebotModel {
+             && let Ok(ref response) = result
+         {
+             let body = &response.raw_response.body;
+-            let extended = if self.provider == "anthropic" {
+-                crate::llm::usage::ExtendedUsage::from_anthropic_body(body)
++            if ledger_started_at.is_some() && !crate::llm::usage::body_has_usage(body) {
++                // Ledger-only: a body without usage is "missing", not zero tokens.
++                accumulator
++                    .lock()
++                    .await
++                    .record_missing_usage(&self.full_model_name, &self.provider);
+             } else {
+-                crate::llm::usage::ExtendedUsage::from_openai_body(body)
+-            };
+-            let cost =
+-                crate::llm::pricing::estimate_cost_extended(&self.full_model_name, &extended);
+-            accumulator
+-                .lock()
+-                .await
+-                .add(extended, &self.full_model_name, &self.provider, cost);
++                let extended = if self.provider == "anthropic" {
++                    crate::llm::usage::ExtendedUsage::from_anthropic_body(body)
++                } else {
++                    crate::llm::usage::ExtendedUsage::from_openai_body(body)
++                };
++                // With the ledger disabled the status is always `Estimated`,
++                // which is exactly what `add` records.
++                let (cost, cost_status) = crate::llm::pricing::estimate_cost_with_status(
++                    &self.full_model_name,
++                    &extended,
++                );
++                accumulator.lock().await.add_with_status(
++                    extended,
++                    &self.full_model_name,
++                    &self.provider,
++                    cost,
++                    cost_status,
++                );
++            }
++        }
++
++        // Ledger-only: total latency and error count for the routed call.
++        if let Some(started_at) = ledger_started_at
++            && let Some(ref accumulator) = self.usage_accumulator
++        {
++            let latency_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
++            let mut accumulator = accumulator.lock().await;
++            accumulator.record_latency(latency_ms);
++            if result.is_err() {
++                accumulator.record_error();
++            }
+         }
+ 
+         result
+@@ -1742,13 +1786,24 @@ async fn record_streaming_usage(
+     provider: &str,
+ ) {
+     if let Some(acc) = accumulator {
++        if crate::aie::ledger_enabled() && !crate::llm::usage::body_has_usage(body) {
++            // Ledger-only: a body without usage is "missing", not zero tokens.
++            acc.lock()
++                .await
++                .record_missing_usage(model_name, provider);
++            return;
++        }
++
+         let extended = if provider == "anthropic" {
+             crate::llm::usage::ExtendedUsage::from_anthropic_body(body)
+         } else {
+             crate::llm::usage::ExtendedUsage::from_openai_body(body)
+         };
+-        let cost = crate::llm::pricing::estimate_cost_extended(model_name, &extended);
+-        acc.lock().await.add(extended, model_name, provider, cost);
++        let (cost, cost_status) =
++            crate::llm::pricing::estimate_cost_with_status(model_name, &extended);
++        acc.lock()
++            .await
++            .add_with_status(extended, model_name, provider, cost, cost_status);
+     }
+ }
+ 
+diff --git a/src/llm/pricing.rs b/src/llm/pricing.rs
+index 0a95916..312c611 100644
+--- a/src/llm/pricing.rs
++++ b/src/llm/pricing.rs
+@@ -4,6 +4,9 @@
+ //! actual costs depend on provider agreements, caching, and batching.
+ //! Unknown models fall back to a conservative default.
+ 
++use crate::aie::pricing_override::{self, PriceOverride, PriceTable};
++use crate::llm::usage::{CostStatus, ExtendedUsage};
++
+ /// Per-token pricing for a model.
+ struct ModelPricing {
+     /// Cost per input token in USD.
+@@ -19,7 +22,11 @@ struct ModelPricing {
+ /// Look up pricing for a model name. Matches on the model portion
+ /// (after the provider/ prefix) so "anthropic/claude-sonnet-4-20250514"
+ /// and "claude-sonnet-4-20250514" both match.
+-fn lookup_pricing(model_name: &str) -> ModelPricing {
++///
++/// The boolean is `false` when the model is not in the built-in table and the
++/// conservative fallback price was returned.
++fn lookup_pricing(model_name: &str) -> (ModelPricing, bool) {
++    let mut is_known = true;
+     let model = model_name
+         .split_once('/')
+         .map(|(_, m)| m)
+@@ -28,7 +35,7 @@ fn lookup_pricing(model_name: &str) -> ModelPricing {
+     let per_m = |price: f64| price / 1_000_000.0;
+ 
+     // Anthropic cache-write pricing is 1.25× input. OpenAI cache-write is same as input.
+-    match model {
++    let pricing = match model {
+         m if m.starts_with("claude-opus-4") => ModelPricing {
+             input: per_m(15.0),
+             output: per_m(75.0),
+@@ -157,15 +164,73 @@ fn lookup_pricing(model_name: &str) -> ModelPricing {
+             cache_write: per_m(0.55),
+         },
+ 
+-        _ => ModelPricing {
+-            input: per_m(3.0),
+-            output: per_m(15.0),
+-            cached_input: per_m(0.30),
+-            cache_write: per_m(3.75),
+-        },
++        _ => {
++            is_known = false;
++            ModelPricing {
++                input: per_m(3.0),
++                output: per_m(15.0),
++                cached_input: per_m(0.30),
++                cache_write: per_m(3.75),
++            }
++        }
++    };
++
++    (pricing, is_known)
++}
++
++fn pricing_from_override(price: &PriceOverride) -> ModelPricing {
++    ModelPricing {
++        input: price.input,
++        output: price.output,
++        cached_input: price.cached_input,
++        cache_write: price.cache_write,
+     }
+ }
+ 
++/// Ledger-enabled resolution: operator override first, then the built-in
++/// table. Unknown models keep the fallback price but are reported as
++/// `Unknown` instead of `Estimated`.
++fn resolve_ledger_pricing(
++    model_name: &str,
++    price_table: Option<&PriceTable>,
++) -> (ModelPricing, CostStatus) {
++    if let Some(price) = price_table.and_then(|table| table.lookup(model_name)) {
++        let status = if price.is_confirmed {
++            CostStatus::Confirmed
++        } else {
++            CostStatus::Estimated
++        };
++        return (pricing_from_override(&price), status);
++    }
++
++    let (pricing, is_known) = lookup_pricing(model_name);
++    let status = if is_known {
++        CostStatus::Estimated
++    } else {
++        CostStatus::Unknown
++    };
++    (pricing, status)
++}
++
++/// Resolve pricing for a model. With the ledger disabled this is exactly the
++/// upstream behaviour: built-in table, always `Estimated`.
++fn resolve_pricing(model_name: &str) -> (ModelPricing, CostStatus) {
++    if !crate::aie::ledger_enabled() {
++        return (lookup_pricing(model_name).0, CostStatus::Estimated);
++    }
++    resolve_ledger_pricing(model_name, pricing_override::table())
++}
++
++/// Cost of one call. `reasoning_tokens` is informational only: providers
++/// already include reasoning in the output token count (`completion_tokens`
++/// on OpenAI-compatible bodies), so it must not be billed a second time.
++fn cost_for_usage(pricing: &ModelPricing, usage: &ExtendedUsage) -> f64 {
++    (usage.input_tokens as f64 * pricing.input)
++        + (usage.output_tokens as f64 * pricing.output)
++        + (usage.cache_read_tokens as f64 * pricing.cached_input)
++        + (usage.cache_write_tokens as f64 * pricing.cache_write)
++}
++
+ /// Estimate cost in USD for a completion call.
+ ///
+ /// `cached_input_tokens` are subtracted from `input_tokens` for pricing
+@@ -176,7 +241,7 @@ pub fn estimate_cost(
+     output_tokens: u64,
+     cached_input_tokens: u64,
+ ) -> f64 {
+-    let pricing = lookup_pricing(model_name);
++    let (pricing, _) = resolve_pricing(model_name);
+ 
+     let uncached_input = input_tokens.saturating_sub(cached_input_tokens);
+     (uncached_input as f64 * pricing.input)
+@@ -185,13 +250,18 @@ pub fn estimate_cost(
+ }
+ 
+ /// Estimate cost using the full extended usage breakdown.
+-pub fn estimate_cost_extended(model_name: &str, usage: &super::usage::ExtendedUsage) -> f64 {
+-    let pricing = lookup_pricing(model_name);
++pub fn estimate_cost_extended(model_name: &str, usage: &ExtendedUsage) -> f64 {
++    estimate_cost_with_status(model_name, usage).0
++}
+ 
+-    (usage.input_tokens as f64 * pricing.input)
+-        + (usage.output_tokens as f64 * pricing.output)
+-        + (usage.cache_read_tokens as f64 * pricing.cached_input)
+-        + (usage.cache_write_tokens as f64 * pricing.cache_write)
++/// Estimate cost and report how trustworthy the price is.
++///
++/// With the ledger disabled the status is always `Estimated` (upstream
++/// behaviour). With it enabled: `Confirmed`/`Estimated` from an operator
++/// override, `Estimated` for built-in prices, `Unknown` for the fallback.
++pub fn estimate_cost_with_status(model_name: &str, usage: &ExtendedUsage) -> (f64, CostStatus) {
++    let (pricing, status) = resolve_pricing(model_name);
++    (cost_for_usage(&pricing, usage), status)
+ }
+ 
+ #[cfg(test)]
+@@ -218,4 +288,73 @@ mod tests {
+         let cost = estimate_cost("unknown-provider/mystery-model", 1000, 500, 0);
+         assert!(cost > 0.0);
+     }
++
++    #[test]
++    fn test_reasoning_tokens_are_not_double_counted() {
++        // completion_tokens (500) already includes the 100 reasoning tokens.
++        let with_reasoning = ExtendedUsage::from_openai_body(&serde_json::json!({
++            "usage": {
++                "prompt_tokens": 1000,
++                "completion_tokens": 500,
++                "completion_tokens_details": { "reasoning_tokens": 100 }
++            }
++        }));
++        let without_reasoning = ExtendedUsage::from_openai_body(&serde_json::json!({
++            "usage": { "prompt_tokens": 1000, "completion_tokens": 500 }
++        }));
++        assert_eq!(with_reasoning.reasoning_tokens, 100);
++        assert_eq!(with_reasoning.output_tokens, 500);
++
++        let (cost, _) = estimate_cost_with_status("openai/gpt-4o", &with_reasoning);
++        let (baseline, _) = estimate_cost_with_status("openai/gpt-4o", &without_reasoning);
++        // $2.50/M * 1000 + $10/M * 500 = 0.0025 + 0.005
++        assert!((cost - 0.0075).abs() < 1e-10);
++        assert!((cost - baseline).abs() < 1e-15);
++    }
++
++    #[test]
++    fn test_ledger_unknown_model_keeps_fallback_price_with_unknown_status() {
++        let usage = ExtendedUsage {
++            input_tokens: 1000,
++            output_tokens: 500,
++            ..Default::default()
++        };
++        let (pricing, status) = resolve_ledger_pricing("unknown-provider/mystery-model", None);
++        assert_eq!(status, CostStatus::Unknown);
++        assert!((cost_for_usage(&pricing, &usage) - 0.0105).abs() < 1e-10);
++    }
++
++    #[test]
++    fn test_ledger_known_model_stays_estimated() {
++        let empty_table = PriceTable::default();
++        let (_, status) =
++            resolve_ledger_pricing("anthropic/claude-sonnet-4-20250514", Some(&empty_table));
++        assert_eq!(status, CostStatus::Estimated);
++    }
++
++    #[test]
++    fn test_ledger_override_takes_precedence() {
++        use crate::aie::config::{PriceEntry, PriceStatus};
++
++        let table = PriceTable::from_entries(&[PriceEntry {
++            model: "example/model".to_string(),
++            input_per_m: 1.0,
++            output_per_m: 2.0,
++            cached_input_per_m: None,
++            cache_write_per_m: None,
++            status: PriceStatus::Confirmed,
++        }]);
++        let usage = ExtendedUsage {
++            input_tokens: 1_000_000,
++            output_tokens: 1_000_000,
++            cache_read_tokens: 1_000_000,
++            cache_write_tokens: 1_000_000,
++            reasoning_tokens: 0,
++        };
++
++        let (pricing, status) = resolve_ledger_pricing("example/model-flash", Some(&table));
++        assert_eq!(status, CostStatus::Confirmed);
++        // 1 (input) + 2 (output) + 1 (cached, defaults to input) + 1 (cache write)
++        assert!((cost_for_usage(&pricing, &usage) - 5.0).abs() < 1e-9);
++    }
+ }
+diff --git a/src/llm/usage.rs b/src/llm/usage.rs
+index 8503740..6759f2c 100644
+--- a/src/llm/usage.rs
++++ b/src/llm/usage.rs
+@@ -66,6 +66,20 @@ impl ExtendedUsage {
+     }
+ }
+ 
++/// Whether a raw response body actually carries token usage.
++///
++/// True when `usage` is an object with a numeric `prompt_tokens`
++/// (OpenAI-compatible) or `input_tokens` (Anthropic). A missing usage block
++/// is not the same thing as zero tokens.
++pub fn body_has_usage(body: &serde_json::Value) -> bool {
++    let Some(usage) = body.get("usage").and_then(|usage| usage.as_object()) else {
++        return false;
++    };
++    ["prompt_tokens", "input_tokens"]
++        .iter()
++        .any(|key| usage.get(*key).is_some_and(|value| value.is_number()))
++}
++
+ /// Cost classification for a usage record.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case")]
+@@ -74,6 +88,7 @@ pub enum CostStatus {
+     #[default]
+     Included,
+     Unknown,
++    Confirmed,
+ }
+ 
+ impl CostStatus {
+@@ -82,16 +97,18 @@ impl CostStatus {
+             CostStatus::Estimated => "estimated",
+             CostStatus::Included => "included",
+             CostStatus::Unknown => "unknown",
++            CostStatus::Confirmed => "confirmed",
+         }
+     }
+ 
+     /// Return the more conservative of two statuses.
+-    /// Unknown > Estimated > Included.
++    /// Unknown > Estimated > Included > Confirmed.
+     fn most_conservative(self, other: CostStatus) -> CostStatus {
+         match (self, other) {
+             (CostStatus::Unknown, _) | (_, CostStatus::Unknown) => CostStatus::Unknown,
+             (CostStatus::Estimated, _) | (_, CostStatus::Estimated) => CostStatus::Estimated,
+-            _ => CostStatus::Included,
++            (CostStatus::Included, _) | (_, CostStatus::Included) => CostStatus::Included,
++            _ => CostStatus::Confirmed,
+         }
+     }
+ }
+@@ -115,6 +132,13 @@ pub struct UsageAccumulator {
+     pub request_count: u32,
+     pub estimated_cost_usd: f64,
+     pub cost_status: CostStatus,
++    /// Successful calls whose response body carried no usage block. Counted in
++    /// `request_count` but contributing no tokens and no cost.
++    pub usage_missing_calls: u32,
++    /// Wall-clock latency summed over routed completion calls.
++    pub total_latency_ms: u64,
++    /// Routed completion calls that ended in an error.
++    pub error_calls: u32,
+     /// Track per-model usage for the `model` column. We record the most-used
+     /// model (by request count) when flushing.
+     model_requests: std::collections::HashMap<String, u32>,
+@@ -126,8 +150,22 @@ impl UsageAccumulator {
+         Self::default()
+     }
+ 
+-    /// Record one API call's usage.
++    /// Record one API call's usage with the default `Estimated` cost status.
+     pub fn add(&mut self, usage: ExtendedUsage, model: &str, provider: &str, cost: f64) {
++        self.add_with_status(usage, model, provider, cost, CostStatus::Estimated);
++    }
++
++    /// Record one API call's usage with an explicit cost status.
++    pub fn add_with_status(
++        &mut self,
++        usage: ExtendedUsage,
++        model: &str,
++        provider: &str,
++        cost: f64,
++        call_status: CostStatus,
++    ) {
++        let is_first_call = self.request_count == 0;
++
+         self.input_tokens += usage.input_tokens;
+         self.output_tokens += usage.output_tokens;
+         self.cache_read_tokens += usage.cache_read_tokens;
+@@ -136,15 +174,34 @@ impl UsageAccumulator {
+         self.request_count += 1;
+         self.estimated_cost_usd += cost;
+ 
+-        // Determine cost status for this call.
+-        let call_status = if cost > 0.0 {
+-            CostStatus::Estimated
++        self.merge_cost_status(call_status, is_first_call);
++
++        *self.model_requests.entry(model.to_string()).or_insert(0) += 1;
++        if self.provider.is_none() {
++            self.provider = Some(provider.to_string());
++        }
++    }
++
++    /// The first call sets the status, later calls can only make it more
++    /// conservative. (Merging into the `Included` default would make
++    /// `Confirmed` unreachable.)
++    fn merge_cost_status(&mut self, call_status: CostStatus, is_first_call: bool) {
++        self.cost_status = if is_first_call {
++            call_status
+         } else {
+-            // Zero cost could mean included or unknown. We mark as estimated
+-            // when we have pricing info (cost == 0 is valid for zero-token calls).
+-            CostStatus::Estimated
++            self.cost_status.most_conservative(call_status)
+         };
+-        self.cost_status = self.cost_status.most_conservative(call_status);
++    }
++
++    /// Record a successful call whose response carried no usage block. The
++    /// call counts as a request, adds no tokens or cost, and makes the cost
++    /// status `Unknown`.
++    pub fn record_missing_usage(&mut self, model: &str, provider: &str) {
++        let is_first_call = self.request_count == 0;
++
++        self.request_count += 1;
++        self.usage_missing_calls += 1;
++        self.merge_cost_status(CostStatus::Unknown, is_first_call);
+ 
+         *self.model_requests.entry(model.to_string()).or_insert(0) += 1;
+         if self.provider.is_none() {
+@@ -152,6 +209,16 @@ impl UsageAccumulator {
+         }
+     }
+ 
++    /// Add the wall-clock latency of one routed completion call.
++    pub fn record_latency(&mut self, latency_ms: u64) {
++        self.total_latency_ms = self.total_latency_ms.saturating_add(latency_ms);
++    }
++
++    /// Count one routed completion call that ended in an error.
++    pub fn record_error(&mut self) {
++        self.error_calls = self.error_calls.saturating_add(1);
++    }
++
+     /// Returns true if any usage was recorded.
+     pub fn has_usage(&self) -> bool {
+         self.request_count > 0
+@@ -173,11 +240,48 @@ impl UsageAccumulator {
+         agent_id: &str,
+         process_type: &str,
+         conversation_id: Option<&str>,
++    ) -> Result<(), sqlx::Error> {
++        self.flush_with_ledger(
++            pool,
++            agent_id,
++            process_type,
++            conversation_id,
++            crate::aie::ledger_enabled(),
++        )
++        .await
++    }
++
++    /// Flush with an explicit ledger flag. With `ledger_enabled == false` this
++    /// runs exactly the upstream INSERT.
++    async fn flush_with_ledger(
++        &self,
++        pool: &SqlitePool,
++        agent_id: &str,
++        process_type: &str,
++        conversation_id: Option<&str>,
++        ledger_enabled: bool,
+     ) -> Result<(), sqlx::Error> {
+         if !self.has_usage() {
+             return Ok(());
+         }
+ 
++        if ledger_enabled {
++            match self
++                .insert_extended(pool, agent_id, process_type, conversation_id)
++                .await
++            {
++                Ok(()) => return Ok(()),
++                Err(error) => {
++                    // Most likely the extended migration has not run yet. Keep
++                    // the core usage data by falling back to the legacy columns.
++                    tracing::warn!(
++                        %error,
++                        "extended token usage insert failed, falling back to legacy columns"
++                    );
++                }
++            }
++        }
++
+         let model = self.primary_model();
+         let provider = self.provider.as_deref().unwrap_or("unknown");
+         let cost_status = self.cost_status.as_str();
+@@ -212,6 +316,141 @@ impl UsageAccumulator {
+ 
+         Ok(())
+     }
++
++    /// Ledger-enabled INSERT including the extended columns.
++    ///
++    /// Unlike the legacy path, a partial or fallback-priced cost is still
++    /// stored (with `cost_status` saying how far to trust it). The cost is
++    /// NULL only when no call reported usage at all.
++    async fn insert_extended(
++        &self,
++        pool: &SqlitePool,
++        agent_id: &str,
++        process_type: &str,
++        conversation_id: Option<&str>,
++    ) -> Result<(), sqlx::Error> {
++        let model = self.primary_model();
++        let provider = self.provider.as_deref().unwrap_or("unknown");
++        let cost = if self.usage_missing_calls >= self.request_count {
++            None
++        } else {
++            Some(self.estimated_cost_usd)
++        };
++
++        sqlx::query(
++            "INSERT INTO token_usage (
++                agent_id, process_type, conversation_id, model, provider,
++                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
++                reasoning_tokens, request_count, estimated_cost_usd, cost_status,
++                usage_missing_calls, total_latency_ms, error_calls
++            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++        )
++        .bind(agent_id)
++        .bind(process_type)
++        .bind(conversation_id)
++        .bind(&model)
++        .bind(provider)
++        .bind(self.input_tokens as i64)
++        .bind(self.output_tokens as i64)
++        .bind(self.cache_read_tokens as i64)
++        .bind(self.cache_write_tokens as i64)
++        .bind(self.reasoning_tokens as i64)
++        .bind(self.request_count as i32)
++        .bind(cost)
++        .bind(self.cost_status.as_str())
++        .bind(self.usage_missing_calls as i64)
++        .bind(i64::try_from(self.total_latency_ms).unwrap_or(i64::MAX))
++        .bind(self.error_calls as i64)
++        .execute(pool)
++        .await?;
++
++        Ok(())
++    }
++}
++
++/// One aggregated row of `usage_summary`: a (UTC day, model, process type) group.
++#[derive(Debug, Clone, Serialize, PartialEq)]
++pub struct UsageSummaryRow {
++    /// UTC day, `YYYY-MM-DD`.
++    pub day: String,
++    pub model: String,
++    pub process_type: String,
++    /// Number of `token_usage` rows (process invocations) in the group.
++    pub invocations: i64,
++    pub request_count: i64,
++    pub input_tokens: i64,
++    pub output_tokens: i64,
++    pub cache_read_tokens: i64,
++    pub cache_write_tokens: i64,
++    pub reasoning_tokens: i64,
++    /// Sum of the non-NULL costs in the group.
++    pub estimated_cost_usd: f64,
++    /// Invocations whose `cost_status` is `unknown`.
++    pub unknown_cost_invocations: i64,
++    pub usage_missing_calls: i64,
++    pub error_calls: i64,
++    pub total_latency_ms: i64,
++}
++
++/// Aggregate token usage recorded at or after `since_rfc3339`, grouped by UTC
++/// day, model and process type.
++///
++/// The bound is normalised to UTC inside SQLite, so offsets such as `-03:00`
++/// are accepted. An unparseable bound yields no rows. Requires the
++/// `20260410000001_token_usage_extended` migration.
++pub async fn usage_summary(
++    pool: &SqlitePool,
++    since_rfc3339: &str,
++) -> Result<Vec<UsageSummaryRow>, sqlx::Error> {
++    let rows = sqlx::query(
++        "SELECT
++            substr(recorded_at, 1, 10) AS day,
++            model,
++            process_type,
++            COUNT(*) AS invocations,
++            COALESCE(SUM(request_count), 0) AS request_count,
++            COALESCE(SUM(input_tokens), 0) AS input_tokens,
++            COALESCE(SUM(output_tokens), 0) AS output_tokens,
++            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
++            COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
++            COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
++            COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd,
++            COALESCE(SUM(CASE WHEN cost_status = 'unknown' THEN 1 ELSE 0 END), 0)
++                AS unknown_cost_invocations,
++            COALESCE(SUM(usage_missing_calls), 0) AS usage_missing_calls,
++            COALESCE(SUM(error_calls), 0) AS error_calls,
++            COALESCE(SUM(total_latency_ms), 0) AS total_latency_ms
++        FROM token_usage
++        WHERE recorded_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ?)
++        GROUP BY 1, 2, 3
++        ORDER BY 1, 2, 3",
++    )
++    .bind(since_rfc3339)
++    .fetch_all(pool)
++    .await?;
++
++    let mut summary = Vec::with_capacity(rows.len());
++    for row in &rows {
++        summary.push(UsageSummaryRow {
++            day: sqlx::Row::try_get(row, "day")?,
++            model: sqlx::Row::try_get(row, "model")?,
++            process_type: sqlx::Row::try_get(row, "process_type")?,
++            invocations: sqlx::Row::try_get(row, "invocations")?,
++            request_count: sqlx::Row::try_get(row, "request_count")?,
++            input_tokens: sqlx::Row::try_get(row, "input_tokens")?,
++            output_tokens: sqlx::Row::try_get(row, "output_tokens")?,
++            cache_read_tokens: sqlx::Row::try_get(row, "cache_read_tokens")?,
++            cache_write_tokens: sqlx::Row::try_get(row, "cache_write_tokens")?,
++            reasoning_tokens: sqlx::Row::try_get(row, "reasoning_tokens")?,
++            estimated_cost_usd: sqlx::Row::try_get(row, "estimated_cost_usd")?,
++            unknown_cost_invocations: sqlx::Row::try_get(row, "unknown_cost_invocations")?,
++            usage_missing_calls: sqlx::Row::try_get(row, "usage_missing_calls")?,
++            error_calls: sqlx::Row::try_get(row, "error_calls")?,
++            total_latency_ms: sqlx::Row::try_get(row, "total_latency_ms")?,
++        });
++    }
++
++    Ok(summary)
+ }
+ 
+ #[cfg(test)]
+@@ -311,4 +550,215 @@ mod tests {
+         assert_eq!(usage.cache_write_tokens, 200);
+         assert_eq!(usage.reasoning_tokens, 100);
+     }
++
++    #[test]
++    fn test_body_has_usage() {
++        assert!(body_has_usage(&serde_json::json!({
++            "usage": { "prompt_tokens": 0, "completion_tokens": 0 }
++        })));
++        assert!(body_has_usage(&serde_json::json!({
++            "usage": { "input_tokens": 10, "output_tokens": 5 }
++        })));
++        assert!(!body_has_usage(&serde_json::json!({ "choices": [] })));
++        assert!(!body_has_usage(&serde_json::json!({ "usage": null })));
++        assert!(!body_has_usage(&serde_json::json!({ "usage": {} })));
++        assert!(!body_has_usage(&serde_json::json!({
++            "usage": { "prompt_tokens": null }
++        })));
++        assert!(!body_has_usage(&serde_json::json!({
++            "usage": { "completion_tokens": 5 }
++        })));
++    }
++
++    #[test]
++    fn test_missing_usage_is_not_zero_usage() {
++        let mut accumulator = UsageAccumulator::new();
++        accumulator.record_missing_usage("example/model", "example");
++
++        assert!(accumulator.has_usage());
++        assert_eq!(accumulator.request_count, 1);
++        assert_eq!(accumulator.usage_missing_calls, 1);
++        assert_eq!(accumulator.input_tokens, 0);
++        assert_eq!(accumulator.estimated_cost_usd, 0.0);
++        assert_eq!(accumulator.cost_status, CostStatus::Unknown);
++        assert_eq!(accumulator.primary_model(), "example/model");
++    }
++
++    #[test]
++    fn test_confirmed_status_is_reachable_and_downgrades() {
++        let usage = ExtendedUsage::default();
++
++        let mut accumulator = UsageAccumulator::new();
++        accumulator.add_with_status(usage, "m", "p", 0.01, CostStatus::Confirmed);
++        accumulator.add_with_status(usage, "m", "p", 0.01, CostStatus::Confirmed);
++        assert_eq!(accumulator.cost_status, CostStatus::Confirmed);
++
++        accumulator.add(usage, "m", "p", 0.01);
++        assert_eq!(accumulator.cost_status, CostStatus::Estimated);
++
++        accumulator.record_missing_usage("m", "p");
++        assert_eq!(accumulator.cost_status, CostStatus::Unknown);
++
++        assert_eq!(
++            CostStatus::Included.most_conservative(CostStatus::Confirmed),
++            CostStatus::Included
++        );
++        assert_eq!(
++            CostStatus::Confirmed.most_conservative(CostStatus::Confirmed),
++            CostStatus::Confirmed
++        );
++        assert_eq!(CostStatus::Confirmed.to_string(), "confirmed");
++    }
++
++    #[test]
++    fn test_latency_and_error_counters() {
++        let mut accumulator = UsageAccumulator::new();
++        accumulator.record_latency(120);
++        accumulator.record_latency(30);
++        accumulator.record_error();
++
++        assert_eq!(accumulator.total_latency_ms, 150);
++        assert_eq!(accumulator.error_calls, 1);
++        // Errors and latency alone are not usage.
++        assert!(!accumulator.has_usage());
++    }
++
++    async fn migrated_pool() -> SqlitePool {
++        // One connection: every connection to `sqlite::memory:` is its own database.
++        let pool = sqlx::sqlite::SqlitePoolOptions::new()
++            .max_connections(1)
++            .connect("sqlite::memory:")
++            .await
++            .expect("open in-memory sqlite");
++
++        let migrations = [
++            include_str!("../../migrations/20260407000001_token_usage.sql"),
++            include_str!("../../migrations/20260410000001_token_usage_extended.sql"),
++        ];
++        for migration in migrations {
++            for statement in migration.split(';') {
++                if statement.trim().is_empty() {
++                    continue;
++                }
++                sqlx::query(statement)
++                    .execute(&pool)
++                    .await
++                    .expect("apply migration statement");
++            }
++        }
++
++        pool
++    }
++
++    #[tokio::test]
++    async fn test_legacy_flush_leaves_extended_columns_at_default() {
++        let pool = migrated_pool().await;
++
++        let mut accumulator = UsageAccumulator::new();
++        accumulator.add(ExtendedUsage::default(), "openai/gpt-4o", "openai", 0.01);
++        // Recorded in memory, but must not be written with the ledger off.
++        accumulator.record_latency(500);
++        accumulator.record_error();
++        accumulator
++            .flush_with_ledger(&pool, "agent", "channel", None, false)
++            .await
++            .expect("legacy flush");
++
++        let row = sqlx::query(
++            "SELECT usage_missing_calls, total_latency_ms, error_calls, cost_status
++             FROM token_usage",
++        )
++        .fetch_one(&pool)
++        .await
++        .expect("fetch row");
++
++        let usage_missing_calls: i64 =
++            sqlx::Row::try_get(&row, "usage_missing_calls").expect("column");
++        let total_latency_ms: i64 = sqlx::Row::try_get(&row, "total_latency_ms").expect("column");
++        let error_calls: i64 = sqlx::Row::try_get(&row, "error_calls").expect("column");
++        let cost_status: String = sqlx::Row::try_get(&row, "cost_status").expect("column");
++
++        assert_eq!(usage_missing_calls, 0);
++        assert_eq!(total_latency_ms, 0);
++        assert_eq!(error_calls, 0);
++        assert_eq!(cost_status, "estimated");
++    }
++
++    #[tokio::test]
++    async fn test_usage_summary_groups_by_day_model_and_process_type() {
++        let pool = migrated_pool().await;
++        let usage = ExtendedUsage {
++            input_tokens: 1000,
++            output_tokens: 500,
++            cache_read_tokens: 0,
++            cache_write_tokens: 0,
++            reasoning_tokens: 50,
++        };
++        let model = "anthropic/claude-sonnet-4";
++
++        let mut first = UsageAccumulator::new();
++        first.add_with_status(usage, model, "anthropic", 0.01, CostStatus::Confirmed);
++        first.record_latency(100);
++        first
++            .flush_with_ledger(&pool, "agent", "channel", Some("conversation"), true)
++            .await
++            .expect("extended flush");
++
++        let mut second = UsageAccumulator::new();
++        second.add_with_status(usage, model, "anthropic", 0.01, CostStatus::Estimated);
++        second.record_missing_usage(model, "anthropic");
++        second.record_latency(50);
++        second.record_error();
++        second
++            .flush_with_ledger(&pool, "agent", "channel", None, true)
++            .await
++            .expect("extended flush");
++
++        let mut third = UsageAccumulator::new();
++        third.add(usage, "openai/gpt-4o", "openai", 0.005);
++        third
++            .flush_with_ledger(&pool, "agent", "branch", None, false)
++            .await
++            .expect("legacy flush");
++
++        let summary = usage_summary(&pool, "1970-01-01T00:00:00Z")
++            .await
++            .expect("summary");
++        assert_eq!(summary.len(), 2);
++
++        let channel = &summary[0];
++        assert_eq!(channel.model, model);
++        assert_eq!(channel.process_type, "channel");
++        assert_eq!(channel.day.len(), 10);
++        assert_eq!(channel.invocations, 2);
++        assert_eq!(channel.request_count, 3);
++        assert_eq!(channel.input_tokens, 2000);
++        assert_eq!(channel.output_tokens, 1000);
++        assert_eq!(channel.reasoning_tokens, 100);
++        assert!((channel.estimated_cost_usd - 0.02).abs() < 1e-9);
++        assert_eq!(channel.unknown_cost_invocations, 1);
++        assert_eq!(channel.usage_missing_calls, 1);
++        assert_eq!(channel.error_calls, 1);
++        assert_eq!(channel.total_latency_ms, 150);
++
++        let branch = &summary[1];
++        assert_eq!(branch.model, "openai/gpt-4o");
++        assert_eq!(branch.process_type, "branch");
++        assert_eq!(branch.invocations, 1);
++        assert_eq!(branch.request_count, 1);
++        assert_eq!(branch.usage_missing_calls, 0);
++        assert_eq!(branch.unknown_cost_invocations, 0);
++
++        // Offsets are normalised to UTC, future and invalid bounds match nothing.
++        let with_offset = usage_summary(&pool, "1970-01-01T00:00:00-03:00")
++            .await
++            .expect("summary");
++        assert_eq!(with_offset.len(), 2);
++        let future = usage_summary(&pool, "2999-01-01T00:00:00Z")
++            .await
++            .expect("summary");
++        assert!(future.is_empty());
++        let invalid = usage_summary(&pool, "not-a-date").await.expect("summary");
++        assert!(invalid.is_empty());
++    }
+ }
